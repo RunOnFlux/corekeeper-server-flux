@@ -126,3 +126,7 @@ Admins.json back as it stops (measured), so an edit made under it would be undon
   never passed to the server as arguments; mod archives capped at 512 MB unpacked;
   `mod-install-url` for mod.io; SteamCMD's "Missing configuration" worked around.
 - **1.0.0** (2026-10-11): first release.
+- **1.0.6** (2026-12-12): an update that Steam refuses with `state is 0x6` (the installed build's
+  manifests are no longer served to an anonymous login, and SteamCMD's cache of them was lost with
+  the container) is now redone once as a new install, so the server is no longer left on the old
+  version; the cache is kept on the install volume (`flux-steam/depotcache`).

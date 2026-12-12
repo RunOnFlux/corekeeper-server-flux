@@ -52,6 +52,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 [ -n "${dir}" ] || exit 0
+echo call >>/tmp/steamcmd-calls
+acf="${dir}/steamapps/appmanifest_1963720.acf"
+# Steam refuses the old build's manifests: every update over an existing install ends in 0x6, only a
+# fresh install works. /tmp/steam-down: the fresh install fails too.
+if [ -f /tmp/steam-0x6 ] && [ -f "${acf}" ]; then echo "Error! App '1963720' state is 0x6 after update job."; exit 8; fi
+if [ -f /tmp/steam-down ]; then echo "Error! App '1963720' state is 0x202 after update job."; exit 8; fi
 mkdir -p "${dir}/linux64" "${dir}/CoreKeeperServer_Data/StreamingAssets" "${dir}/steamapps"
 printf '"AppState"\n{\n\t"buildid"\t\t"100"\n}\n' >"${dir}/steamapps/appmanifest_1963720.acf"
 cat >"${dir}/CoreKeeperServer" <<'GAME'
@@ -119,6 +125,54 @@ check "and not on the synced data volume" "1" "$(status test -e "${data}/flux/fl
 check "the banner is in the container output" "0" "$(status grep -q 'Core Keeper server image by FluxCloud - https://runonflux.com' /tmp/entry.log)"
 check "and in flux.log" "0" "$(status grep -q 'Host this and 30+ other games in one click: https://runonflux.com/games' "${logf}")"
 check "at the container start and again for each generation" "1" "$([ "$(grep -c 'server image by FluxCloud' /tmp/entry.log)" -ge 2 ] && echo 1 || echo 0)"
+
+# A real container ends with its supervisor; here the display of the previous run would stay behind.
+fresh_display() {
+  pkill -x Xvfb
+  wait_for '! pgrep -x Xvfb >/dev/null' 10
+}
+
+# --- Steam answers "state is 0x6" (the old build's manifests are gone) ----------------------------
+srv=/mnt/corekeeper/server
+acf="${srv}/steamapps/appmanifest_1963720.acf"
+check "the depotcache is on the install volume" "${srv}/flux-steam/depotcache" "$(readlink "${HOME:-/root}/.local/share/Steam/depotcache")"
+touch /tmp/steam-0x6
+: >/tmp/steamcmd-calls
+fresh_display
+/opt/flux/flux-entrypoint.sh >/tmp/entry2.log 2>&1 &
+entry=$!
+check "a 0x6 update is redone as a new install and the server starts" "0" "$(status wait_for 'grep -q "the server is up" /tmp/entry2.log' 40)"
+check "after one failed attempt" "2" "$(wc -l </tmp/steamcmd-calls)"
+check "and says why" "1" "$(grep -c 'updating as a new install' /tmp/entry2.log)"
+check "no leftover copy of the record" "1" "$(status test -e "${acf}.pre-fresh")"
+kill -TERM "${entry}"
+wait_for '! kill -0 ${entry} 2>/dev/null' 20
+
+# The fresh install fails too: the old record comes back and the installed build starts.
+printf '"AppState"\n{\n\t"buildid"\t\t"99"\n}\n' >"${acf}"
+touch /tmp/steam-down
+: >/tmp/steamcmd-calls
+fresh_display
+/opt/flux/flux-entrypoint.sh >/tmp/entry3.log 2>&1 &
+entry=$!
+check "a failed new install starts the installed build" "0" "$(status wait_for 'grep -q "the server is up" /tmp/entry3.log' 60)"
+check "after all five attempts" "5" "$(wc -l </tmp/steamcmd-calls)"
+check "with the old build's record back" "1" "$(grep -c '"99"' "${acf}")"
+kill -TERM "${entry}"
+wait_for '! kill -0 ${entry} 2>/dev/null' 20
+
+# A stop between the two left only the copy: the next start puts it back before updating.
+mv "${acf}" "${acf}.pre-fresh"
+rm -f /tmp/steam-down
+: >/tmp/steamcmd-calls
+fresh_display
+/opt/flux/flux-entrypoint.sh >/tmp/entry4.log 2>&1 &
+entry=$!
+check "an interrupted new install is picked up again" "0" "$(status wait_for 'grep -q "the server is up" /tmp/entry4.log' 40)"
+check "through the same 0x6 path" "2" "$(wc -l </tmp/steamcmd-calls)"
+kill -TERM "${entry}"
+wait_for '! kill -0 ${entry} 2>/dev/null' 20
+rm -f /tmp/steam-0x6
 
 printf '\n%d passed, %d failed\n' "${pass}" "${fail}"
 [ "${fail}" = "0" ] || { echo '--- entrypoint log'; cat /tmp/entry.log; exit 1; }

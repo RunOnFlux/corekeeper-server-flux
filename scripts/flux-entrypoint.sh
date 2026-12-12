@@ -51,6 +51,18 @@ flux_banner "Core Keeper"
 rm -f "${FLUX_STATE_DIR}/current.log" 2>/dev/null
 rm -rf "${FLUX_STATE_DIR}/logs" 2>/dev/null
 
+# SteamCMD's depotcache onto the INSTALL volume. It holds the manifests of the installed build, which
+# the NEXT update needs and which Steam refuses to an anonymous login once a build is old. In the
+# container's own layer they are lost on every redeploy, and the first update after it fails with
+# "state is 0x6 after update job" (see update_server). Local to the node, like the install, never synced.
+steam_home="${HOME:-/root}/.local/share/Steam"
+mkdir -p "${s}/flux-steam/depotcache" "${steam_home}"
+if [ ! -L "${steam_home}/depotcache" ]; then
+  [ -d "${steam_home}/depotcache" ] && cp -an "${steam_home}/depotcache/." "${s}/flux-steam/depotcache/" 2>/dev/null
+  rm -rf "${steam_home}/depotcache"
+  ln -s "${s}/flux-steam/depotcache" "${steam_home}/depotcache"
+fi
+
 if ! port="$(flux_game_port "${CK_PORT-27015}")"; then
   flux_log "ERROR CK_PORT='${CK_PORT:-}' is not a port from 1024 to 65534 (or 'relay'); refusing to start"
   ck state crashed "CK_PORT is not a usable port"
@@ -112,19 +124,39 @@ update_server() {
   # No `validate` on the first attempt: it re-hashes the whole install on every start. An install
   # that is actually broken fails the first attempt, and every retry validates.
   validate=""
+  local fresh=0 acf="${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf"
+  # A stop in the middle of a fresh install leaves the old build's record only as .pre-fresh.
+  [ ! -f "${acf}" ] && [ -f "${acf}.pre-fresh" ] && [ -x "${s}/${FLUX_GAME_PROCESS}" ] && cp -f "${acf}.pre-fresh" "${acf}"
   for attempt in 1 2 3 4 5; do
     # shellcheck disable=SC2086  # validate is "" or "validate"
     # app_info_update + a second app_update in the same run: SteamCMD answers "Missing
     # configuration" to a first app_update now and then (measured with other apps).
     if steamcmd +force_install_dir "${s}" +login anonymous +app_info_update 1 +app_update "${FLUX_STEAM_APP}" +app_update "${FLUX_STEAM_APP}" ${validate} +quit >/tmp/steamcmd.log 2>&1; then
-      flux_log "server build $(flux_installed_build "${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf")"
+      rm -f "${acf}.pre-fresh"
+      flux_log "server build $(flux_installed_build "${acf}")"
       return 0
     fi
     [ "${terminating}" = "1" ] && return 1
-    validate="validate"
-    flux_log "WARN steamcmd failed (attempt ${attempt}/5): $(grep -aE 'ERROR|Error|error' /tmp/steamcmd.log | tail -2 | tr '\n' ' ')retrying in 5s with validate"
+    if grep -aqE "state is 0x6( |$)" /tmp/steamcmd.log && [ "${fresh}" = "0" ] && [ -f "${acf}" ]; then
+      # An update from build A to B needs A's depot manifests (SteamCMD's depotcache, see the top).
+      # When they are gone Steam will NOT hand an old manifest to an anonymous login, and neither
+      # retrying nor validate gets past it: only a fresh install over the top does (the whole
+      # download again). Once, and only for "state is 0x6", never for a network failure, which a
+      # re-download cannot fix.
+      fresh=1
+      validate=""
+      [ -f "${acf}.pre-fresh" ] || cp -f "${acf}" "${acf}.pre-fresh"
+      rm -rf "${acf}" "${s}/steamapps/downloading" "${s}/steamapps/temp"
+      flux_log "WARN Steam no longer serves the installed build's manifests; updating as a new install"
+    else
+      validate="validate"
+    fi
+    flux_log "WARN steamcmd failed (attempt ${attempt}/5): $(grep -aE 'ERROR|Error|error' /tmp/steamcmd.log | tail -2 | tr '\n' ' ')retrying in 5s${validate:+ with validate}"
     sleep 5
   done
+  # The fresh install did not finish: put the old build's record back, so the update watch still
+  # knows which build is running.
+  [ "${fresh}" = "1" ] && [ -f "${acf}.pre-fresh" ] && cp -f "${acf}.pre-fresh" "${acf}"
   if [ -x "${s}/${FLUX_GAME_PROCESS}" ]; then
     flux_log "WARN could not update from Steam; starting the build already installed"
     return 0
